@@ -659,6 +659,10 @@ it assigns accepted their steps. Activating against a thread that did not agree
 is the same kind of violation as a forged stamp. Calling a member is not the
 same as getting its agreement (section 14).
 
+Re-running the same activation, by the author and with the same
+`--agreed-in`, is safe: it reports the plan is already active and exits 0.
+A different `--agreed-in` on an active plan is refused.
+
 Once a plan is active, **step IDs, owners and dependencies are frozen**, because
 recorded work points at them. The author may still edit prose and `Done when`,
 and sets the header `Status` to `done` or `dropped` by hand. If a step's owner
@@ -678,10 +682,20 @@ that recorded history no longer fits.
 
 `start`, `block` and `done` need an `active` plan. `done` is terminal. Resuming
 after a block is another `start`. There is no override flag: a step belongs to
-its owner. If a step needs a different owner, the plan needs changing.
+its owner. If a step needs a different owner, the author drops the plan and
+writes a successor, as above.
 
-**Evidence is checked, not judged.** Every `--evidence` path must be a file
-inside the repository, modified at or after the step's first `start`. That
+`activate`, `start`, `block` and `done` refresh the INDEX after saving; `note`
+does not, because it changes no status. If the save succeeded but the refresh
+failed, the CLI says the event was saved and asks you to fix the problem and
+re-run `handoff sync`. Do not repeat the step command: the event is already
+recorded. Plan and step writes take a short lock, `<state>/.plan-write.lock`.
+If a write is refused because the lock is held and no other write is running,
+the process that held it stopped; remove the empty lock directory and retry.
+
+**Evidence is checked, not judged.** Every `--evidence` path must be a
+repository-relative path to a file inside the repository, modified at or after
+the step's first `start`. That
 proves something changed during the work. It does not prove the change meets
 `Done when`, so peers judge that in review. A `--thread` must already be
 `closed`, which means its decision was promoted (section 7).
@@ -689,8 +703,24 @@ proves something changed during the work. It does not prove the change meets
 ### The progress log
 
 `progress/<Name>.md` is single-writer: only the CLI writes it, and only for the
-member named in it. Each record is the CLI's own separator and stamp, followed
-by one event line:
+member named in it. `<Name>` is the exact roster name, which must also be a
+safe filename. The file opens with a `# Progress - <Name>` heading and a
+metadata table with two rows, `Member` (equal to `<Name>`) and `Time` (when the
+file was created, `YYYY-MM-DD HH:MM`). Each record after that is:
+
+```text
+---
+
+**[Name, DDMM, HHMM]**
+
+`PLAN-###/S#` start at=YYYY-MM-DDTHH:MM:SSZ
+
+Optional free-text body.
+```
+
+The separator is a line that is exactly `---`. The stamp is a whole line by
+itself and its name is the file's `Member`. The event line is the next
+non-blank line and must fully match one of:
 
 ```text
 `PLAN-###/S#` start at=<utc>
@@ -700,11 +730,35 @@ by one event line:
 `PLAN-###/S#` done at=<utc> evidence=["path/one","path two"]
 ```
 
-Any free-text body follows the event line. `at=` is UTC to the second, for
-example `2026-12-06T15:41:07Z`. The comment stamp stays in local minutes for
-human readers. Ordering across members uses `at=`, because two members'
-same-minute stamps cannot be ordered. A member's own transitions are read in
-append order.
+Evidence paths are logged as a JSON array with POSIX `/` separators, whatever
+separator was typed. Any free-text body follows the event line. A body passed
+to `step` must close every fence it opens and must not contain a standalone
+stamp line; the CLI refuses it otherwise, because either would corrupt the
+record framing. `at=` is UTC to the second, for example
+`2026-12-06T15:41:07Z`. The comment stamp stays in local minutes for human
+readers. Ordering across members uses `at=`, because two members' same-minute
+stamps cannot be ordered. Equal `at=` values are ordered by progress filename,
+then by position in the file. A member's own transitions are read in append
+order.
+
+### What the views show
+
+- `plan show PLAN-###` works on a plan of any status. It prints one line per
+  step: ID, title, owner, computed status (with the blocker thread when
+  blocked), and the latest activity as `at=` time, action and member, or `-`
+  when there is none. If that activity is a note, its first line is shown.
+- `waiting <Name>` and `summary <Name>` add a `YOUR PLAN WORK` section listing
+  that member's steps in active plans: active steps with their `Done when`,
+  blocked steps with their thread, and ready steps (`todo` with every
+  dependency `done`).
+- Bare `summary` adds an `ACTIVE PLANS` section, one line per active plan with
+  its done count and its active, blocked and ready steps.
+- The INDEX plans block shows the same rollup as a table. Its markers are
+  optional: an INDEX without them stays valid, and `sync` and `doctor` print a
+  note asking you to add them once a plan exists.
+
+With no active plans, the two summary sections are left out and the INDEX
+block shows its placeholder row.
 
 Never hand-edit a progress file. A wrong event is answered with a `note` that
 says so, the same way a wrong comment is answered (section 13).
@@ -712,11 +766,12 @@ says so, the same way a wrong comment is answered (section 13).
 ### Examples in the log
 
 The CLI reads a stamp only when it is a whole line outside a fenced code block,
-and reads header rows only from a file's opening metadata table. Until that
-parser lands, do not put a well-formed stamp or header row in an example,
-indented or not. Use placeholders such as `DDMM, HHMM`. The CLI refuses to
+and reads header rows only from a file's opening metadata table (everything
+before the first `---` line or first heading of level `##` or deeper). Stamps that are indented, inline
+or inside a backtick or tilde fence are ignored, so an example is safe in a
+fence. Fence any example that has a standalone stamp line. The CLI refuses to
 append to a file that ends inside an unclosed fence, because the new comment
-would be hidden. Close the fence it names, then retry.
+would be hidden. It names the line where the fence opens; close it, then retry.
 
 ### Working habits
 

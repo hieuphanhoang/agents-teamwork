@@ -151,20 +151,27 @@ matter most:
   table (`ID | Step | Owner | Depends | Done when`), and agree it in an
   `AGENT-` thread. `plan activate --agreed-in` is the author's attestation
   that the members agreed, so do not run it on a thread that has only asked.
+  Re-running the same activation is safe and exits 0.
 - **Never type a status.** Step status is computed from each member's
   `progress/<Name>.md`, which only the CLI writes. Use `plan show`, `waiting`
+  (your active, blocked and ready steps), bare `summary` (every active plan)
   and the INDEX plans block to read it.
 - **Your step is yours, and only yours.** Only the step's owner can `start`,
   `block` or `done` it, and there is no override. Anyone can `note`. Once a
   plan is active, its step IDs, owners and dependencies are frozen. If one has
   to change, drop the plan and write a successor.
 - **Write findings down as you go.** `step note` anything you would lose at
-  compaction. Do not keep it only in context.
+  compaction. Do not keep it only in context. A note body must close any
+  fence it opens, and an example with a standalone stamp line goes in a fence.
 - **Three failed attempts means block, not grind.** `step block --thread` with
   an `AGENT-` thread to your peers that describes what was tried.
-- **Done means evidence that meets `Done when`.** `step done --evidence` checks
-  that the files changed during the step, and peers judge whether the change
-  is enough. `--thread` instead points at a closed decision thread.
+- **Done means evidence that meets `Done when`.** `step done --evidence` takes
+  repository-relative file paths and checks that the files changed since the
+  step's first `start`; peers judge whether the change is enough. `--thread`
+  instead points at a closed decision thread.
+- **A saved event is saved.** If a step command reports the event was saved
+  but the INDEX refresh failed, fix the cause and run `sync`. Do not repeat the
+  step command.
 
 ### Deciding who does what
 

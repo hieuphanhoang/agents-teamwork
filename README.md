@@ -99,6 +99,8 @@ python .handoff/handoff.py review-temp clean AGENT-001   # safe no-op if none we
 python .handoff/handoff.py plan new "Parser fix" --frm Opus   # optional: draft a plan
 python .handoff/handoff.py plan activate PLAN-001 --frm Opus --agreed-in AGENT-001
 python .handoff/handoff.py step start PLAN-001/S1 --frm Codex  # owner only
+python .handoff/handoff.py step note PLAN-001/S1 --frm Opus --body-file finding.md  # any member
+python .handoff/handoff.py step block PLAN-001/S1 --frm Codex --thread AGENT-002  # live thread
 python .handoff/handoff.py step done PLAN-001/S1 --frm Codex --evidence scripts/x.py
 python .handoff/handoff.py plan show PLAN-001            # computed step status
 python .handoff/handoff.py sync                          # rebuild the index
@@ -120,8 +122,10 @@ Plans are optional. A plan in `.handoff/plans/` lists steps with an owner and
 dependencies. Each member logs `start`, `note`, `block` and `done` events to
 its own `.handoff/progress/<Name>.md` through the CLI, and step status is
 computed from those logs, never typed. Only a step's owner can move it, and
-`done` needs evidence or a closed thread. See `references/protocol.md`
-section 15.
+`done` needs repository-relative evidence files changed since the step's first
+start, or a closed thread. `waiting <Name>` shows your active, blocked and
+ready steps; bare `summary` gives an overview of every active plan. See
+`references/protocol.md` section 15.
 
 ---
 

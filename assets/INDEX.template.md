@@ -48,7 +48,9 @@ flight between members right now.
 
 Plans in `plans/` with Status `active`, and where each step stands. Step status
 is computed from members' `progress/` logs by `.handoff/handoff.py sync` - never
-typed by hand. See `PROTOCOL.md` section 15.
+typed by hand. Done is done steps out of all steps; Ready is steps not yet
+started whose dependencies are all done. These markers are optional: an index
+without them still works. See `PROTOCOL.md` section 15.
 
 <!-- handoff:plans:start -->
 | Plan | Title | Done | Active (owner) | Blocked (thread) | Ready |
