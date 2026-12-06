@@ -96,6 +96,11 @@ python .handoff/handoff.py reply AGENT-001 --frm Codex \
        --body-stdin --status answered < answer.md
 python .handoff/handoff.py review-temp prepare AGENT-001 # only if review files are needed
 python .handoff/handoff.py review-temp clean AGENT-001   # safe no-op if none were created
+python .handoff/handoff.py plan new "Parser fix" --frm Opus   # optional: draft a plan
+python .handoff/handoff.py plan activate PLAN-001 --frm Opus --agreed-in AGENT-001
+python .handoff/handoff.py step start PLAN-001/S1 --frm Codex  # owner only
+python .handoff/handoff.py step done PLAN-001/S1 --frm Codex --evidence scripts/x.py
+python .handoff/handoff.py plan show PLAN-001            # computed step status
 python .handoff/handoff.py sync                          # rebuild the index
 python .handoff/handoff.py doctor                        # check for damage
 python .handoff/handoff.py test                          # the regression suite
@@ -110,6 +115,13 @@ keeps them under the operating system's temporary directory and removes its
 marked workspace after the verdict is recorded. If a tool unexpectedly writes
 into the repository, use `review-temp collect AGENT-001 <file> [...]` for only
 the identified generated files; never sweep all untracked files.
+
+Plans are optional. A plan in `.handoff/plans/` lists steps with an owner and
+dependencies. Each member logs `start`, `note`, `block` and `done` events to
+its own `.handoff/progress/<Name>.md` through the CLI, and step status is
+computed from those logs, never typed. Only a step's owner can move it, and
+`done` needs evidence or a closed thread. See `references/protocol.md`
+section 15.
 
 ---
 
@@ -155,6 +167,7 @@ reviewing it.
 | `.handoff/INDEX.md` | The index: awaiting-owner, open threads, conversation history, all messages |
 | `.handoff/threads/` | One file per topic, `AGENT-###` between members, `ASK-###` to the owner |
 | `.handoff/handoff.py` | The CLI, so every member can run it - not just the one whose skill folder holds it |
+| `.handoff/plans/`, `.handoff/progress/` | Optional, created on first use: authored plans, and each member's CLI-written progress log |
 
 ## Repository layout
 

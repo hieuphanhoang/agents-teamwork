@@ -44,6 +44,20 @@ flight between members right now.
 
 ---
 
+## Active plans
+
+Plans in `plans/` with Status `active`, and where each step stands. Step status
+is computed from members' `progress/` logs by `.handoff/handoff.py sync` - never
+typed by hand. See `PROTOCOL.md` section 15.
+
+<!-- handoff:plans:start -->
+| Plan | Title | Done | Active (owner) | Blocked (thread) | Ready |
+|---|---|---|---|---|---|
+| - | *no active plans* | | | | |
+<!-- handoff:plans:end -->
+
+---
+
 ## Conversation history
 
 **Newest first.** One row per speaker's turn - consecutive updates from the same

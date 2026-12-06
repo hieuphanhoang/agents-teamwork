@@ -1,6 +1,6 @@
 ---
 name: agents-collaboration-protocol
-description: Multi-agent collaboration and coordination for AI coding agents that do not share a session, memory, or runtime. Set up and run a file-based protocol so several agents from different providers (Claude Code, ChatGPT/Codex, opencode, Qwen, Cursor, Grok, and chat-only models) can work the same repository together without overwriting each other or duplicating work. Use this whenever the user mentions working with another AI model on a project, agent teamwork or collaboration, handing work off between agents, adding a member to a project, splitting a codebase between agents, a shared log between agents, or asks how two AIs should coordinate — even if they never say "protocol" or "handoff". Also use it when deciding which agent should own or do what, when deciding whether one agent may call another agent directly or the user starts each one, and when a repo already has .handoff/INDEX.md and .handoff/threads/ and a thread needs writing, answering, or the index resyncing, and when onboarding a new agent to an existing multi-agent project.
+description: Multi-agent collaboration and coordination for AI coding agents that do not share a session, memory, or runtime. Set up and run a file-based protocol so several agents from different providers (Claude Code, ChatGPT/Codex, opencode, Qwen, Cursor, Grok, and chat-only models) can work the same repository together without overwriting each other or duplicating work. Use this whenever the user mentions working with another AI model on a project, agent teamwork or collaboration, handing work off between agents, adding a member to a project, splitting a codebase between agents, a shared log between agents, or asks how two AIs should coordinate — even if they never say "protocol" or "handoff". Also use it when deciding which agent should own or do what, when deciding whether one agent may call another agent directly or the user starts each one, and when a repo already has .handoff/INDEX.md and .handoff/threads/ and a thread needs writing, answering, or the index resyncing, and when onboarding a new agent to an existing multi-agent project. Also use it to write a shared plan for multi-step work across agents and to track or report progress against that plan's steps.
 ---
 
 # Agents Collaboration Protocol
@@ -109,6 +109,10 @@ call nobody.
 | Reply in a thread | `handoff.py reply AGENT-004 --frm Sol --body-file reply.md --status answered` |
 | Close a thread once the decision is in the code | `handoff.py close AGENT-004 --frm Sol --promoted-to path/to/changed/file.py` |
 | Contain optional review files | `handoff.py review-temp prepare AGENT-004`; use `collect` if files appeared in the repo; always finish with `clean` |
+| Draft a plan for multi-step work | `handoff.py plan new "title" --frm Opus` |
+| Activate it once its thread agreed | `handoff.py plan activate PLAN-001 --frm Opus --agreed-in AGENT-004` |
+| Where a plan stands | `handoff.py plan show PLAN-001` |
+| Work your step | `handoff.py step start\|note\|block\|done PLAN-001/S2 --frm Sol ...` |
 | Brief a relay member with no file access | `handoff.py brief Grok --out briefing.txt` (add `--compact` past their first briefing) |
 | Rebuild the index | `handoff.py sync` |
 | Check for damage | `handoff.py doctor` |
@@ -134,6 +138,33 @@ because it is believed.
 Write the **Conversation history** prose by hand; only a participant knows what
 a turn actually meant. Keep one row per speaker's turn, newest at the top, and
 extend your own last row rather than adding another until someone else posts.
+
+### Following a plan
+
+Write a plan when work spans several steps across more than one owner and
+someone will need to know where it stands after a context reset. Do not write
+one for every task: a single-owner change needs a thread, not a plan.
+`references/protocol.md` section 15 has the full rules. These are the ones that
+matter most:
+
+- **Discuss first, then activate.** Draft with `plan new`, fill in the Steps
+  table (`ID | Step | Owner | Depends | Done when`), and agree it in an
+  `AGENT-` thread. `plan activate --agreed-in` is the author's attestation
+  that the members agreed, so do not run it on a thread that has only asked.
+- **Never type a status.** Step status is computed from each member's
+  `progress/<Name>.md`, which only the CLI writes. Use `plan show`, `waiting`
+  and the INDEX plans block to read it.
+- **Your step is yours, and only yours.** Only the step's owner can `start`,
+  `block` or `done` it, and there is no override. Anyone can `note`. Once a
+  plan is active, its step IDs, owners and dependencies are frozen. If one has
+  to change, drop the plan and write a successor.
+- **Write findings down as you go.** `step note` anything you would lose at
+  compaction. Do not keep it only in context.
+- **Three failed attempts means block, not grind.** `step block --thread` with
+  an `AGENT-` thread to your peers that describes what was tried.
+- **Done means evidence that meets `Done when`.** `step done --evidence` checks
+  that the files changed during the step, and peers judge whether the change
+  is enough. `--thread` instead points at a closed decision thread.
 
 ### Deciding who does what
 
@@ -324,7 +355,7 @@ it is probably an owner question.
   custom `--state-dir` names and their rejection cases, roster-participant
   drift, stale Conversation history, `close`'s promotion checks, the
   hand-edited markdown forms an invocation-mode line arrives in, and index
-  completeness. Run it after changing the script; these are the cases that have
+  completeness, and the plan and progress layer. Run it after changing the script; these are the cases that have
   actually bitten.
 - `assets/` — templates the script writes, including the `CONTRIBUTING.md`
   every project gets for its own working conventions. Edit these to change what
