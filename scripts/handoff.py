@@ -15,7 +15,9 @@ Stdlib only. Works on Windows, macOS, Linux.
   close   close a thread after promoted files pass existence and recency checks
   review-temp contain and clean up optional files created during a review
   migrate rename legacy CHATLOG.md/chat_logs storage to INDEX.md/threads
-  sync    regenerate the handoff INDEX.md index blocks from threads/
+  plan    create, activate or show an authored plan
+  step    record progress on a plan step
+  sync    regenerate the handoff INDEX.md blocks
   summary print what is waiting right now, for a member arriving cold
   waiting alias for 'summary <member>' - what is waiting on you
   brief   emit a paste-ready briefing for a member with no file access
@@ -27,6 +29,8 @@ stdin for anything long or quoted: shells disagree about quoting, and a mangled
 comment is a lie in the record.
 """
 import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 import datetime
 import fnmatch
 import hashlib
@@ -37,16 +41,18 @@ import re
 import shutil
 import sys
 import tempfile
+from typing import Optional
 
 THREAD_FILE = re.compile(r"^(AGENT|ASK)-(\d{3})-(.+)\.md$")
 STAMP = re.compile(r"\*\*\[([^,\]]+), (\d{4}), (\d{4})\]\*\*")
 # Anything that opens a line like a comment header. A header that does not also
 # match STAMP is invisible to every other command, so doctor must say so rather
 # than silently counting the comment as absent.
-HEADERISH = re.compile(r"^\*\*\[(.+?)\]\*\*\s*$", re.M)
+HEADERISH = re.compile(r"^\*\*\[(.*?)\]\*\*$")
 # Key is anything between the bold markers. Never enumerate allowed characters:
 # real repos carry "From -> To" and "From <arrow> To" and we must read both.
-HDR_ROW = re.compile(r"^\|\s*\*\*(.+?)\*\*\s*\|\s*(.*?)\s*\|\s*$", re.M)
+HDR_ROW = re.compile(r"^\|\s*\*\*(.+?)\*\*\s*\|\s*(.*?)\s*\|\s*$")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 ISO = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 HISTORY_TIME = re.compile(r"^\|\s*(\d{2})-(\d{2})\s+(\d{2}):(\d{2})\s*\|")
 
@@ -77,6 +83,8 @@ BLOCKS = {
     "open": ("<!-- handoff:open:start -->", "<!-- handoff:open:end -->"),
     "threads": ("<!-- handoff:threads:start -->", "<!-- handoff:threads:end -->"),
 }
+PLANS_BLOCK = ("<!-- handoff:plans:start -->", "<!-- handoff:plans:end -->")
+UNCHECKED = object()
 
 # Characters that differ across providers. Normalise before parsing so a repo
 # written by one agent stays readable to another.
@@ -103,11 +111,20 @@ def pretty(ddmm, hhmm):
     return f"{ddmm[:2]}-{ddmm[2:]} {hhmm[:2]}:{hhmm[2:]}"
 
 
-def atomic_write(path, text):
-    """Write via temp + os.replace so a crash or a racing reader never sees half a file."""
-    tmp = path.with_name(path.name + ".handoff-tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+def atomic_write(path, text, *, expected=UNCHECKED, newline=None):
+    """Stage all bytes before checking the digest and replacing the target."""
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, newline=newline,
+                                         suffix=".handoff-tmp", delete=False) as stream:
+            tmp = pathlib.Path(stream.name)
+            stream.write(text)
+        if expected is not UNCHECKED and digest(path) != expected:
+            sys.exit(f"{path.name} changed on disk while composing. Re-read it and retry.")
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None and tmp.exists():
+            tmp.unlink()
 
 
 def atomic_copy(src, dst):
@@ -430,6 +447,54 @@ def owes_reply(t):
     return to
 
 
+def markdown_lines(text):
+    """Return lines, indexes outside fences, and the line of an unclosed fence."""
+    lines = text.splitlines()
+    visible = []
+    fence = None
+    for i, line in enumerate(lines):
+        marker = FENCE.fullmatch(line)
+        if fence:
+            if (marker and marker[1][0] == fence[0][0] and len(marker[1]) >= len(fence[0])
+                    and not marker[2].strip()):
+                fence = None
+        elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            fence = marker[1], i + 1
+        else:
+            visible.append(i)
+    return lines, visible, fence[1] if fence else None
+
+
+def metadata_rows(lines, visible):
+    """Opening metadata ends at the first separator or section heading."""
+    for i in visible:
+        line = lines[i].rstrip()
+        if line == "---" or re.match(r"^ {0,3}#{2,6}\s", line):
+            break
+        m = HDR_ROW.fullmatch(lines[i])
+        if m:
+            yield i, m[1].strip(), m[2].strip()
+
+
+def stamp_lines(lines, visible):
+    for i in visible:
+        line = lines[i].rstrip()
+        if HEADERISH.fullmatch(line):
+            yield i, STAMP.fullmatch(line), line
+
+
+def unclosed_fence(path, line):
+    return f"{path.name}: unclosed fence at line {line} - close it before appending"
+
+
+def read_text_snapshot(path, *, keep_newlines=False):
+    data = path.read_bytes()
+    text = data.decode("utf-8")
+    if not keep_newlines:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text, hashlib.sha256(data).hexdigest()
+
+
 def read_threads(root, requested=None):
     d = threads_dir(root, requested)
     if not d.is_dir():
@@ -443,11 +508,12 @@ def read_threads(root, requested=None):
         # whether the file changed after this read. Hashing a re-read would leave
         # the very gap the check exists to close. The newline folding reproduces
         # what text mode would have done, so writing back is unchanged.
-        data = f.read_bytes()
-        raw = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        raw, before = read_text_snapshot(f)
         text = fold(raw)
-        hdr = {k.strip(): v.strip() for k, v in HDR_ROW.findall(text)}
-        stamps = STAMP.findall(text)
+        lines, visible, fence = markdown_lines(text)
+        hdr = {key: value for _, key, value in metadata_rows(lines, visible)}
+        stamp_rows = list(stamp_lines(lines, visible))
+        stamps = [m.groups() for _, m, _ in stamp_rows if m]
         iso = ISO.search(hdr.get("Time", ""))
         base = (datetime.datetime(*map(int, iso.groups()))
                 if iso else datetime.datetime.fromtimestamp(f.stat().st_mtime))
@@ -463,7 +529,8 @@ def read_threads(root, requested=None):
             "type": hdr.get("Type", "-"),
             "stamps": stamps, "dated": dated,
             "last_dt": next((d for _, d in reversed(dated) if d), None),
-            "base": base, "digest": hashlib.sha256(data).hexdigest(),
+            "base": base, "digest": before, "fence": fence,
+            "bad_stamps": [(i + 1, line) for i, m, line in stamp_rows if not m],
         })
     return out
 
@@ -474,13 +541,20 @@ def next_id(root, kind, requested=None):
 
 
 def set_header(text, key, value):
-    """Insert or replace a header row, tolerating the folded and unfolded key."""
-    pat = re.compile(r"^\|\s*\*\*" + re.escape(key) + r"\*\*\s*\|.*\|\s*$", re.M)
-    row = f"| **{key}** | {value} |"
-    if pat.search(text):
-        return pat.sub(row, text, count=1)
-    anchor = re.compile(r"^\|\s*\*\*Status\*\*\s*\|.*\|\s*$", re.M)
-    return anchor.sub(lambda m: m.group(0) + "\n" + row, text, count=1)
+    """Edit opening metadata only, even if the body repeats a header name."""
+    lines, visible, _ = markdown_lines(text)
+    rows = {fold(name): i for i, name, _ in metadata_rows(lines, visible)}
+    kept = text.splitlines(keepends=True)
+    row = f"| **{key}** | {value} |\n"
+    if key in rows:
+        i = rows[key]
+        kept[i] = row if kept[i].endswith("\n") else row.rstrip("\n")
+    elif rows:
+        i = rows.get("Status", max(rows.values()))
+        if not kept[i].endswith("\n"):
+            kept[i] += "\n"
+        kept.insert(i + 1, row)
+    return "".join(kept)
 
 
 def refresh_meta(t):
@@ -710,6 +784,8 @@ def cmd_reply(a):
     if not match:
         sys.exit(f"no thread {a.id}")
     t = match[0]
+    if t["fence"]:
+        sys.exit(unclosed_fence(t["path"], t["fence"]))
     before = t["digest"]
     body = body_from(a)
     if body is None:
@@ -736,17 +812,27 @@ def cmd_reply(a):
     print_history_reminder(state)
 
 
-def promoted_path(root, value):
+def repo_relative_path(value):
     parts = re.split(r"[\\/]+", value)
     posix = pathlib.PurePosixPath(value)
     win = pathlib.PureWindowsPath(value)
     if posix.is_absolute() or win.is_absolute() or win.drive or ".." in parts:
-        sys.exit(f"unsafe promoted path '{value}' - use a path relative to --root")
+        return None
     clean_parts = [p for p in parts if p and p != "."]
-    if not clean_parts:
+    return pathlib.Path(*clean_parts) if clean_parts else None
+
+
+def promoted_path(root, value):
+    rel = repo_relative_path(value)
+    if rel is None:
         sys.exit(f"unsafe promoted path '{value}' - use a path relative to --root")
-    clean = pathlib.Path(*clean_parts)
-    return root / clean
+    return root / rel
+
+
+def check_mtime(path, since):
+    """Use the caller's clock basis and an inclusive lower bound."""
+    mtime = datetime.datetime.fromtimestamp(path.stat().st_mtime, tz=since.tzinfo)
+    return mtime, mtime >= since
 
 
 def review_temp_dir(root, state, thread_id):
@@ -897,6 +983,8 @@ def cmd_close(a):
     st = status_token(t)
     if st in {"closed", "withdrawn", "superseded"}:
         sys.exit(f"{t['id']} is already terminal ({st})")
+    if t["fence"]:
+        sys.exit(unclosed_fence(t["path"], t["fence"]))
     if not t["base"]:
         sys.exit(f"{t['id']} has no valid creation timestamp to verify against")
 
@@ -907,8 +995,8 @@ def cmd_close(a):
         if not path.exists():
             problems.append(f"{raw}: missing")
             continue
-        mtime = datetime.datetime.fromtimestamp(path.stat().st_mtime)
-        if mtime < t["base"]:
+        mtime, recent = check_mtime(path, t["base"])
+        if not recent:
             problems.append(f"{raw}: stale (modified {mtime.strftime('%Y-%m-%d %H:%M')}, "
                             f"thread created {t['base'].strftime('%Y-%m-%d %H:%M')})")
             continue
@@ -944,6 +1032,724 @@ def _row(t, cols):
     return "| " + " | ".join(cols) + " |"
 
 
+# ---------------------------------------------------------- plans and progress
+PLAN_ID = r"PLAN-[0-9]{3}"
+STEP_ID = r"S[0-9]+"
+AGENT_ID = r"AGENT-[0-9]{3}"
+PLAN_FILE = re.compile(rf"({PLAN_ID})-[a-z0-9]+(?:-[a-z0-9]+)*\.md")
+PLAN_HEADING = re.compile(rf"# `({PLAN_ID})` - (.+)")
+STEP_REF = re.compile(rf"({PLAN_ID})/({STEP_ID})")
+EVENT_LINE = re.compile(rf"`({PLAN_ID})/({STEP_ID})` (start|note|block|done) at=(\S+)(.*)")
+UTC_TIME = "%Y-%m-%dT%H:%M:%SZ"
+LOCAL_TIME = "%Y-%m-%d %H:%M"
+PLAN_STATUSES = {"draft", "active", "done", "dropped"}
+STEP_FROM = {"start": {"todo", "blocked"}, "block": {"active"}, "done": {"active"}}
+STEP_TO = {"start": "active", "block": "blocked", "done": "done"}
+WINDOWS_DEVICE = re.compile(r"(?i:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])")
+
+
+@dataclass
+class Event:
+    plan: str
+    step: str
+    action: str
+    at: datetime.datetime
+    member: str
+    path: pathlib.Path
+    line: int
+    body: str
+    thread: str = ""
+
+    @property
+    def order(self):
+        return self.at, self.path.name, self.line
+
+
+@dataclass
+class Step:
+    title: str
+    owner: str
+    depends: tuple
+    done_when: str
+    status: str = "todo"
+    first_start: Optional[datetime.datetime] = None
+    thread: str = ""
+    latest: Optional[Event] = None
+
+
+@dataclass
+class Plan:
+    id: str
+    path: pathlib.Path
+    title: str = ""
+    status: str = ""
+    author: str = ""
+    agreed: str = ""
+    text: str = ""
+    digest: Optional[str] = None
+    steps: dict = field(default_factory=dict)
+    problems: list = field(default_factory=list)
+
+    def unfinished_dependencies(self, step):
+        return [dep for dep in step.depends if self.steps[dep].status != "done"]
+
+
+@dataclass
+class Journal:
+    path: pathlib.Path
+    text: str = ""
+    digest: Optional[str] = None
+    events: list = field(default_factory=list)
+    problems: list = field(default_factory=list)
+
+
+def exact_time(value, fmt):
+    try:
+        result = datetime.datetime.strptime(value, fmt)
+    except ValueError:
+        return None
+    expected = (result.isoformat(timespec="seconds") + "Z" if fmt == UTC_TIME
+                else result.isoformat(sep=" ", timespec="minutes"))
+    return result if value == expected else None
+
+
+def plan_steps(lines, visible):
+    sections = [i for i in visible if re.match(r"^ {0,3}#{1,6}\s", lines[i])]
+    steps_heading = [i for i in sections if lines[i].strip() == "## Steps"]
+    if len(steps_heading) != 1:
+        raise ValueError("expected one ## Steps section")
+    start = steps_heading[0]
+    end = next((i for i in sections if i > start), len(lines))
+    visible = {i for i in visible if not lines[i].startswith(("    ", "\t"))}
+
+    def cells(line):
+        # A backslash escape is a single token, so escaped pipes stay in cells.
+        parts = re.findall(r"(?:\\.|[^|\\]|\\$)+|\|", line.strip())
+        values = [""]
+        for part in parts:
+            if part == "|":
+                values.append("")
+            else:
+                values[-1] += part
+        if line.lstrip().startswith("|"):
+            values.pop(0)
+        if parts and parts[-1] == "|":
+            values.pop()
+        return [roster_value(v.replace(r"\|", "|")) for v in values]
+
+    # The table belongs directly to Steps. Prose or a nested example cannot
+    # substitute for it. Blank lines after the heading are fine.
+    start = next((i for i in range(start + 1, end) if lines[i].strip()), end)
+    if start not in visible or start + 1 not in visible or start + 1 >= end:
+        raise ValueError("expected a table directly under ## Steps")
+    headers, divider = cells(lines[start]), cells(lines[start + 1])
+    if (len(divider) != len(headers) or not all(re.fullmatch(r":?-+:?", c) for c in divider)):
+        raise ValueError("invalid Steps table divider")
+    if len(headers) != len(set(headers)) or "" in headers:
+        raise ValueError("blank or duplicate Steps column names")
+    missing = {"ID", "Step", "Owner"} - set(headers)
+    if missing:
+        raise ValueError(f"missing Steps column(s): {', '.join(sorted(missing))}")
+
+    steps = {}
+    for i in range(start + 2, end):
+        if i not in visible or not lines[i].strip():
+            break
+        if "|" not in lines[i]:
+            break
+        row = cells(lines[i])
+        if len(row) != len(headers):
+            raise ValueError(f"malformed Steps row at line {i + 1}")
+        fields = dict(zip(headers, row))
+        sid = fields["ID"]
+        if not re.fullmatch(STEP_ID, sid) or not fields["Step"] or not fields["Owner"]:
+            raise ValueError(f"invalid step ID, Step or Owner in row {i + 1}: {sid!r}")
+        if sid in steps:
+            raise ValueError(f"duplicate step ID {sid}")
+        depends = fields.get("Depends", "")
+        deps = tuple(part.strip() for part in depends.split(",")) if depends not in {"", "-"} else ()
+        steps[sid] = Step(fields["Step"], fields["Owner"], deps, fields.get("Done when", ""))
+
+    # Remove the dependency edges of ready steps. A remainder is a cycle.
+    remaining = {}
+    for sid, step in steps.items():
+        missing = set(step.depends) - steps.keys()
+        if missing:
+            raise ValueError(f"{sid}: missing dependencies: {', '.join(repr(dep) for dep in sorted(missing))}")
+        remaining[sid] = set(step.depends)
+    while remaining:
+        ready = {sid for sid, deps in remaining.items() if not deps}
+        if not ready:
+            raise ValueError(f"dependency cycle among {', '.join(remaining)}")
+        remaining = {sid: deps - ready for sid, deps in remaining.items() if sid not in ready}
+    return steps
+
+
+def read_plan(path, pid):
+    plan = Plan(pid, path)
+    try:
+        if is_linklike(path):
+            raise ValueError("linked plan file")
+        plan.text, plan.digest = read_text_snapshot(path)
+        lines, visible, fence = markdown_lines(plan.text)
+        heading = PLAN_HEADING.fullmatch(lines[0]) if lines else None
+        if not heading or heading[1] != pid or not heading[2].strip():
+            raise ValueError(f"heading must give the filename ID {pid} and a title")
+        plan.title = heading[2].strip()
+        if fence:
+            raise ValueError(unclosed_fence(path, fence))
+        rows = list(metadata_rows(lines, visible))
+        hdr = {key: value for _, key, value in rows}
+        if len(rows) != len(hdr):
+            raise ValueError("duplicate plan metadata header")
+        plan.author, plan.status, plan.agreed = (hdr.get(k, "") for k in ("Author", "Status", "Agreed in"))
+        if not plan.author:
+            raise ValueError("missing Author header")
+        if plan.status not in PLAN_STATUSES:
+            raise ValueError(f"invalid Status {plan.status!r}; use {', '.join(sorted(PLAN_STATUSES))}")
+        if not exact_time(hdr.get("Time", ""), LOCAL_TIME):
+            raise ValueError("invalid Time header; use YYYY-MM-DD HH:MM")
+        if (plan.agreed != "-" or plan.status != "draft") and not re.fullmatch(AGENT_ID, plan.agreed):
+            raise ValueError("Agreed in must name an AGENT-### thread (or - for a draft)")
+        plan.steps = plan_steps(lines, visible)
+        if plan.status == "active" and not plan.steps:
+            raise ValueError("active plan has no steps")
+    except (OSError, ValueError) as exc:
+        plan.problems.append(f"{path.name}: {exc}")
+    return plan
+
+
+def work_files(root, state, folder, problems):
+    directory = state_dir(root, state) / folder
+    try:
+        directory.resolve().relative_to(root)
+        if is_linklike(directory) or (directory.exists() and not directory.is_dir()):
+            raise ValueError("expected a regular directory")
+        return sorted(p for p in directory.iterdir() if p.suffix.lower() == ".md") if directory.exists() else []
+    except (OSError, RuntimeError, ValueError) as exc:
+        problems.append(f"{state}/{folder}: {exc}")
+        return []
+
+
+def plan_files(root, state, problems):
+    for path in work_files(root, state, "plans", problems):
+        match = PLAN_FILE.fullmatch(path.name)
+        if match:
+            yield match[1], path
+        else:
+            problems.append(f"{path.name}: invalid plan filename; use PLAN-###-<slug>.md")
+
+
+def safe_member_name(member):
+    return (member.splitlines() == [member] and not member.endswith((".", " "))
+            and not re.search(r'[<>:"/\\|?*,\]\x00-\x1f]', member)
+            and not WINDOWS_DEVICE.fullmatch(member.split(".", 1)[0].rstrip()))
+
+
+def evidence_path(value):
+    if value.splitlines() == [value] and "\0" not in value and ":" not in value:
+        return repo_relative_path(value)
+    return None
+
+
+def record_stamps(lines, visible):
+    """A separator and the next nonblank stamp line frame a progress record."""
+    outside = set(visible)
+    for i, match, _ in stamp_lines(lines, visible):
+        prev = i - 1
+        while prev >= 0 and not lines[prev].strip():
+            prev -= 1
+        if prev in outside and lines[prev].rstrip() == "---":
+            yield prev, i, match
+
+
+def read_event(journal, member, stamp, i, lines, visible, end):
+    j = next((j for j in range(i + 1, end) if lines[j].strip()), end)
+    m = EVENT_LINE.fullmatch(lines[j]) if j < end and j in visible else None
+    if not m:
+        raise ValueError("malformed event line under progress stamp")
+    pid, sid, action, timestamp, metadata = m.groups()
+    at = exact_time(timestamp, UTC_TIME)
+    if at is None:
+        raise ValueError(f"invalid UTC timestamp {timestamp!r}")
+    thread = ""
+    match = re.fullmatch(rf" thread=({AGENT_ID})", metadata)
+    if action in {"done", "block"} and match:
+        thread = match[1]
+    elif action == "done" and metadata.startswith(" evidence="):
+        try:
+            paths = json.loads(metadata[len(" evidence="):])
+        except json.JSONDecodeError as exc:
+            raise ValueError("invalid done evidence JSON") from exc
+        if not isinstance(paths, list) or not paths or any(
+                not isinstance(p, str) or evidence_path(p) is None or "\\" in p for p in paths):
+            raise ValueError("invalid done evidence; expected repo-relative POSIX file paths")
+    elif action in {"block", "done"} or metadata:
+        raise ValueError(f"invalid {action} event metadata")
+    body = "\n".join(lines[j + 1:end]).strip("\n")
+    if action == "note" and not body.strip():
+        raise ValueError("note event has no body")
+    if stamp[1] != member:
+        raise ValueError(f"event author {stamp[1]!r} differs from Member {member!r}")
+    return Event(pid, sid, action, at.replace(tzinfo=datetime.timezone.utc), member,
+                 journal.path, i + 1, body, thread)
+
+
+def read_journal(path):
+    journal = Journal(path)
+    try:
+        if is_linklike(path) or path.suffix != ".md" or not safe_member_name(path.stem):
+            raise ValueError("unsafe progress filename")
+        journal.text, journal.digest = read_text_snapshot(path, keep_newlines=True)
+    except (OSError, ValueError) as exc:
+        journal.problems.append(f"{path.name}: {exc}")
+        return journal
+
+    lines, visible, fence = markdown_lines(journal.text)
+    if fence:
+        journal.problems.append(unclosed_fence(path, fence))
+    rows = list(metadata_rows(lines, visible))
+    hdr = {key: value for _, key, value in rows}
+    member = hdr.get("Member")
+    base = exact_time(hdr.get("Time", ""), LOCAL_TIME)
+    if len(rows) != len(hdr) or member != path.stem:
+        journal.problems.append(f"{path.name}: Member header must match the filename and headers must be unique")
+        return journal
+    if base is None:
+        journal.problems.append(f"{path.name}: invalid Time header; use YYYY-MM-DD HH:MM")
+        return journal
+
+    records = list(record_stamps(lines, visible))
+    framed = {i for _, i, _ in records}
+    for i, _, _ in stamp_lines(lines, visible):
+        if i not in framed:
+            journal.problems.append(f"{path.name}:{i + 1}: progress stamp needs a preceding --- separator")
+    dates = iter(resolve_years([m.groups() for _, _, m in records if m], base))
+    outside = set(visible)
+    for n, (_, i, match) in enumerate(records):
+        end = records[n + 1][0] if n + 1 < len(records) else len(lines)
+        try:
+            if not match:
+                raise ValueError("progress stamp is not [Name, DDMM, HHMM]")
+            if next(dates)[1] is None:
+                raise ValueError(f"impossible stamp {match[0]}")
+            journal.events.append(read_event(journal, member, match, i, lines, outside, end))
+        except ValueError as exc:
+            journal.problems.append(f"{path.name}:{i + 1}: {exc}")
+    return journal
+
+
+def agent_thread(threads, tid):
+    matches = [t for t in threads if t["id"] == tid] if re.fullmatch(AGENT_ID, tid) else []
+    return matches[0] if len(matches) == 1 else None
+
+
+def replay_event(plan, event):
+    label = f"{event.path.name}:{event.line}: {event.plan}/{event.step}"
+    step = plan.steps.get(event.step)
+    if step is None:
+        plan.problems.append(f"{label}: event references a missing step")
+        return
+    if event.action != "note":
+        if event.member != step.owner:
+            plan.problems.append(f"{label}: transition author {event.member!r} differs from owner {step.owner!r}")
+            return
+        if plan.status == "draft" or step.status not in STEP_FROM[event.action]:
+            plan.problems.append(f"{label}: impossible {event.action} transition from {step.status} on {plan.status} plan")
+            return
+        step.status = STEP_TO[event.action]
+        step.thread = event.thread
+        if event.action == "start" and step.first_start is None:
+            step.first_start = event.at
+    if step.latest is None or event.order > step.latest.order:
+        step.latest = event
+
+
+@dataclass
+class PlanWork:
+    plans: dict = field(default_factory=dict)
+    journals: dict = field(default_factory=dict)
+    problems: list = field(default_factory=list)
+    notes: list = field(default_factory=list)
+
+    def active(self):
+        return [p for p in self.plans.values() if p.status == "active" and not p.problems]
+
+
+def read_plan_work(root, state, threads):
+    work = PlanWork()
+    for pid, path in plan_files(root, state, work.problems):
+        if pid in work.plans:
+            work.plans[pid].problems.append(f"duplicate plan ID {pid}: {work.plans[pid].path.name}, {path.name}")
+        else:
+            work.plans[pid] = read_plan(path, pid)
+    for path in work_files(root, state, "progress", work.problems):
+        key = path.name.casefold()
+        if key in work.journals:
+            other = work.journals[key]
+            other.problems.append(f"progress filename collision: {other.path.name}, {path.name}")
+        else:
+            work.journals[key] = read_journal(path)
+
+    # Replay only from a structurally usable plan. Each step's transitions can
+    # come from one owner file, whose append order is already preserved here.
+    usable = {pid for pid, p in work.plans.items() if not p.problems}
+    for journal in work.journals.values():
+        work.problems.extend(journal.problems)
+        for event in journal.events:
+            if event.plan not in work.plans:
+                work.problems.append(f"{event.path.name}:{event.line}: event references missing plan {event.plan}")
+            elif event.plan in usable:
+                replay_event(work.plans[event.plan], event)
+
+    names = (roster_names(root, state) or set()) if work.plans else set()
+    for plan in work.plans.values():
+        if plan.id in usable:
+            if plan.agreed != "-" and not agent_thread(threads, plan.agreed):
+                plan.problems.append(f"{plan.id}: Agreed in names missing or ambiguous thread {plan.agreed}")
+            for sid, step in plan.steps.items():
+                label = f"{plan.id}/{sid}"
+                if step.owner not in names:
+                    work.notes.append(f"{label}: step owner {step.owner!r} is not listed in ROSTER.md")
+                if step.status in {"active", "done"}:
+                    for dep in plan.unfinished_dependencies(step):
+                        plan.problems.append(f"{label}: dependency {dep} is not done")
+                if step.thread:
+                    thread = agent_thread(threads, step.thread)
+                    status = status_token(thread) if thread else ""
+                    if step.status == "done" and status != "closed":
+                        work.notes.append(f"{label}: evidence thread {step.thread} is no longer closed")
+                    if step.status == "blocked" and status not in LIVE:
+                        work.notes.append(f"{label}: blocker thread {step.thread} is no longer live")
+            if plan.status == "active" and all(step.status == "done" for step in plan.steps.values()):
+                work.notes.append(f"{plan.id}: active plan has all steps done")
+        work.problems.extend(plan.problems)
+    return work
+
+
+def require_member(root, state, member):
+    names = roster_names(root, state) or set()
+    if member not in names:
+        sys.exit(f"{member!r} is not an exact member name in {state}/ROSTER.md")
+    return names
+
+
+@contextmanager
+def plan_write(root, state):
+    """Serialize plan ID allocation, transitions and their INDEX refreshes."""
+    ensure_no_legacy_storage(root, state)
+    directory = state_dir(root, state)
+    if not directory.is_dir():
+        sys.exit(f"no initialized handoff state at {state} - run `handoff init` first")
+    try:
+        directory.resolve().relative_to(root)
+    except (ValueError, RuntimeError):
+        sys.exit(f"{state} resolves outside --root")
+    lock = directory / ".plan-write.lock"
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        sys.exit(f"another plan or step write holds {state}/{lock.name}; retry. "
+                 "If its process stopped, remove the empty lock directory before retrying.")
+    try:
+        yield
+    finally:
+        lock.rmdir()
+
+
+def selected_plan(work, pid):
+    plan = work.plans.get(pid.upper())
+    if plan is None:
+        sys.exit(f"no plan {pid}; expected an existing PLAN-###")
+    if plan.problems:
+        sys.exit("cannot use plan; fix the following:\n  " + "\n  ".join(plan.problems))
+    return plan
+
+
+def sync_after_save(a, description):
+    try:
+        cmd_sync(a)
+    except (OSError, ValueError, SystemExit) as exc:
+        sys.exit(f"{description}, but INDEX refresh failed: {exc}\nFix the problem and re-run `handoff sync`.")
+
+
+def create_plan(root, state, a):
+    if not threads_dir(root, state).is_dir() or not log_path(root, state).is_file():
+        sys.exit(f"no initialized handoff state at {state} - run `handoff init` first")
+    title = a.title.strip()
+    if not title or a.title.splitlines() != [a.title]:
+        sys.exit("plan title must be nonblank and on one line")
+    problems = []
+    existing = list(plan_files(root, state, problems))
+    if problems:
+        sys.exit("cannot allocate a plan ID; fix the following:\n  " + "\n  ".join(problems))
+    number = max((int(pid.split("-")[1]) for pid, _ in existing), default=0) + 1
+    if number > 999:
+        sys.exit("no unused PLAN-### IDs remain")
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:48].rstrip("-") or "plan"
+    pid = f"PLAN-{number:03d}"
+    path = state_dir(root, state) / "plans" / f"{pid}-{slug}.md"
+    path.parent.mkdir(exist_ok=True)
+    atomic_write(path, f"""# `{pid}` - {title}
+
+| | |
+|---|---|
+| **Author** | {a.frm} |
+| **Status** | draft |
+| **Agreed in** | - |
+| **Time** | {now().strftime(LOCAL_TIME)} |
+
+## Goal
+
+## Done when
+
+## Steps
+
+| ID | Step | Owner | Depends | Done when |
+|---|---|---|---|---|
+""", expected=None)
+    print(f"created {path.relative_to(root).as_posix()}")
+
+
+def show_plan(plan):
+    print(f"{plan.id} - {plan.title} ({plan.status})")
+    for sid, step in plan.steps.items():
+        latest = step.latest
+        activity = "-"
+        if latest:
+            activity = f"{latest.at.strftime(UTC_TIME)} {latest.action} by {latest.member}"
+            if latest.action == "note":
+                activity += f" - {latest.body.strip().splitlines()[0]}"
+        blocker = f"; blocker {step.thread}" if step.status == "blocked" else ""
+        print(f"  {sid} {step.title} | {step.owner} | {step.status}{blocker} | {activity}")
+
+
+def activate_plan(root, state, a, names):
+    threads = read_threads(root, state)
+    plan = selected_plan(read_plan_work(root, state, threads), a.id)
+    if a.frm != plan.author:
+        sys.exit(f"only the plan author {plan.author} can activate {plan.id}")
+    thread = a.agreed_in.upper()
+    if plan.status == "active" and thread == plan.agreed:
+        print(f"{plan.id} is already active (agreed in {thread})")
+        return
+    if plan.status != "draft":
+        sys.exit(f"{plan.id} is {plan.status}; only a draft can be activated")
+    if not plan.steps:
+        sys.exit(f"{plan.id} needs at least one step before activation")
+    unknown = sorted({step.owner for step in plan.steps.values()} - names)
+    if unknown:
+        sys.exit(f"{plan.id}: step owners missing from {state}/ROSTER.md: {', '.join(unknown)}")
+    if not agent_thread(threads, thread):
+        sys.exit(f"{thread}: --agreed-in must name an existing, unambiguous AGENT-### thread")
+    text = set_header(plan.text, "Status", "active")
+    text = set_header(text, "Agreed in", thread)
+    atomic_write(plan.path, text, expected=plan.digest)
+    print(f"activated {plan.id} (agreed in {thread})")
+    sync_after_save(a, f"activation of {plan.id} saved")
+
+
+def cmd_plan(a):
+    root = pathlib.Path(a.root).resolve()
+    state = state_rel(root, a.state_dir)
+    if a.action == "show":
+        ensure_no_legacy_storage(root, state)
+        threads = read_threads(root, state)
+        show_plan(selected_plan(read_plan_work(root, state, threads), a.id))
+        return
+    try:
+        with plan_write(root, state):
+            names = require_member(root, state, a.frm)
+            if a.action == "new":
+                create_plan(root, state, a)
+            else:
+                activate_plan(root, state, a, names)
+    except (OSError, ValueError) as exc:
+        sys.exit(f"cannot {a.action} plan: {exc}")
+
+
+def checked_evidence(root, values, since):
+    paths = []
+    for value in values:
+        rel = evidence_path(value)
+        if rel is None:
+            sys.exit(f"unsafe evidence path {value!r}; use a file path relative to --root")
+        path = root / rel
+        try:
+            path.resolve().relative_to(root)
+        except (ValueError, RuntimeError):
+            sys.exit(f"evidence path {value!r} resolves outside --root")
+        if not path.is_file():
+            sys.exit(f"evidence path {value!r} is missing or is not a file")
+        _, recent = check_mtime(path, since)
+        if not recent:
+            sys.exit(f"evidence path {value!r} is stale; it predates the first start ({since.strftime(UTC_TIME)})")
+        paths.append(rel.as_posix())
+    return json.dumps(paths, separators=(",", ":"))
+
+
+def step_metadata(a, root, plan, step, threads):
+    if a.action == "note":
+        return ""
+    if plan.status != "active":
+        sys.exit(f"{plan.id} is {plan.status}; this transition requires an active plan")
+    if step.owner != a.frm:
+        sys.exit(f"only the step owner {step.owner} can {a.action} {a.target}")
+    if step.status not in STEP_FROM[a.action]:
+        sys.exit(f"cannot {a.action} {a.target} from {step.status}")
+    if a.action == "start":
+        waiting = plan.unfinished_dependencies(step)
+        if waiting:
+            sys.exit(f"cannot start {a.target}; dependencies are not done: {', '.join(waiting)}")
+        return ""
+    if a.thread is not None:
+        tid = a.thread.upper()
+        thread = agent_thread(threads, tid)
+        statuses = LIVE if a.action == "block" else {"closed"}
+        need = "live" if a.action == "block" else "closed"
+        if not thread or status_token(thread) not in statuses:
+            sys.exit(f"{tid}: --thread needs an existing, unambiguous {need} AGENT-### thread")
+        return f" thread={tid}"
+    return " evidence=" + checked_evidence(root, a.evidence, step.first_start)
+
+
+def append_step(root, state, a):
+    names = require_member(root, state, a.frm)
+    if not safe_member_name(a.frm):
+        sys.exit(f"unsafe progress filename for member {a.frm!r}")
+    if sum(name.casefold() == a.frm.casefold() for name in names) > 1:
+        sys.exit(f"progress filename for {a.frm!r} collides with another roster member")
+    target = STEP_REF.fullmatch(a.target.upper())
+    if not target:
+        sys.exit(f"invalid step {a.target!r}; use PLAN-###/S#")
+    body = body_from(a, "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    if a.action == "note" and not body.strip():
+        sys.exit("a note needs a nonblank body: --body, --body-file or --body-stdin")
+    body_lines, visible, fence = markdown_lines(body)
+    if fence:
+        sys.exit(f"progress body has an unclosed fence at line {fence}; close it and retry")
+    if any(stamp_lines(body_lines, visible)):
+        sys.exit("progress body contains a standalone stamp; fence the example and retry")
+
+    threads = read_threads(root, state)
+    work = read_plan_work(root, state, threads)
+    progress = state_dir(root, state) / "progress"
+    path = progress / f"{a.frm}.md"
+    journal = work.journals.get(path.name.casefold(), Journal(path))
+    if journal.path.name != path.name:
+        sys.exit(f"progress filename {path.name} collides with {journal.path.name}")
+    if journal.problems:
+        sys.exit("cannot append progress; fix the following:\n  " + "\n  ".join(journal.problems))
+    plan = selected_plan(work, target[1])
+    step = plan.steps.get(target[2])
+    if step is None:
+        sys.exit(f"no step {target[2]} in {plan.id}")
+    metadata = step_metadata(a, root, plan, step, threads)
+
+    progress.resolve().relative_to(root)
+    if is_linklike(progress):
+        sys.exit("progress must be a regular directory")
+    progress.mkdir(exist_ok=True)
+    clock = now().astimezone()
+    header = (f"# Progress - {a.frm}\n\n| | |\n|---|---|\n| **Member** | {a.frm} |\n"
+              f"| **Time** | {clock.strftime(LOCAL_TIME)} |")
+    stamp = f"**[{a.frm}, {clock.strftime('%d%m, %H%M')}]**"
+    utc = clock.astimezone(datetime.timezone.utc).strftime(UTC_TIME)
+    newline = "\r\n" if "\r\n" in journal.text else "\n"
+    previous = journal.text or header.replace("\n", newline)
+    if not previous.endswith(("\r", "\n")):
+        previous += newline
+    record = f"\n---\n\n{stamp}\n\n`{target[0]}` {a.action} at={utc}{metadata}\n"
+    if body:
+        record += f"\n{body}\n"
+    if digest(plan.path) != plan.digest:
+        sys.exit(f"{plan.path.name} changed on disk while composing. Re-read it and retry.")
+    atomic_write(path, previous + record.replace("\n", newline), expected=journal.digest, newline="")
+    print(f"recorded {a.action} on {target[0]} in {path.relative_to(root).as_posix()}")
+    if a.action != "note":
+        sync_after_save(a, f"{target[0]} {a.action} event saved")
+
+
+def cmd_step(a):
+    root = pathlib.Path(a.root).resolve()
+    state = state_rel(root, a.state_dir)
+    try:
+        with plan_write(root, state):
+            append_step(root, state, a)
+    except (OSError, RuntimeError, ValueError) as exc:
+        sys.exit(f"cannot record progress: {exc}")
+
+
+def plans_block(text):
+    """Return the marker line positions, or a diagnostic for a damaged pair."""
+    lines, visible, _ = markdown_lines(text)
+    starts = [i for i in visible if lines[i].rstrip() == PLANS_BLOCK[0]]
+    ends = [i for i in visible if lines[i].rstrip() == PLANS_BLOCK[1]]
+    if not starts and not ends:
+        return None, None
+    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+        return None, "invalid plans marker block (expected one start followed by one end)"
+    return (starts[0], ends[0]), None
+
+
+def plans_opt_in(state):
+    start, end = PLANS_BLOCK
+    return f"{state}/{INDEX_FILE}: plans exist; add {start} and {end} to opt in"
+
+
+def plan_rollup(plan):
+    done = sum(step.status == "done" for step in plan.steps.values())
+    active = []
+    blocked = []
+    ready = []
+    for sid, step in plan.steps.items():
+        if step.status == "active":
+            active.append(f"{sid} ({step.owner})")
+        elif step.status == "blocked":
+            blocked.append(f"{sid} ({step.thread})")
+        elif step.status == "todo" and not plan.unfinished_dependencies(step):
+            ready.append(sid)
+    return [f"{done}/{len(plan.steps)}", *(", ".join(items) or "-" for items in (active, blocked, ready))]
+
+
+def render_plans(plans):
+    rows = ["| Plan | Title | Done | Active (owner) | Blocked (thread) | Ready |",
+            "|---|---|---|---|---|---|"]
+    for plan in plans:
+        cols = [f"[`{plan.id}`](plans/{plan.path.name})", plan.title, *plan_rollup(plan)]
+        rows.append("| " + " | ".join(c.replace("\\", "\\\\").replace("|", r"\|") for c in cols) + " |")
+    return rows if plans else rows + ["| - | *no active plans* | | | | |"]
+
+
+def print_plan_summary(plans, member):
+    if not plans:
+        return
+    if not member:
+        print("\nACTIVE PLANS")
+        for plan in plans:
+            done, active, blocked, ready = plan_rollup(plan)
+            print(f"  {plan.id} {plan.title} | done {done} | active {active} | blocked {blocked} | ready {ready}")
+        return
+    print(f"\nYOUR PLAN WORK ({member})")
+    shown = False
+    for plan in plans:
+        for sid, step in plan.steps.items():
+            if step.owner.lower() != member.lower():
+                continue
+            detail = ""
+            if step.status == "active":
+                detail = f"Active | Done when: {step.done_when or '-'}"
+            elif step.status == "blocked":
+                detail = f"Blocked | {step.thread}"
+            elif step.status == "todo" and not plan.unfinished_dependencies(step):
+                detail = "Ready"
+            if detail:
+                print(f"  {plan.id}/{sid} {step.title} | {detail}")
+                shown = True
+    if not shown:
+        print("  nothing active, blocked or ready")
+
+
 def cmd_sync(a):
     root = pathlib.Path(a.root).resolve()
     state = state_rel(root, a.state_dir)
@@ -951,11 +1757,12 @@ def cmd_sync(a):
     log = log_path(root, state)
     if not log.exists():
         sys.exit(f"no {state}/{INDEX_FILE} - run `handoff init` first")
+    text, before = read_text_snapshot(log)
 
     for t in read_threads(root, state):
         new = refresh_meta(t)
         if new != t["raw"]:
-            atomic_write(t["path"], new)
+            atomic_write(t["path"], new, expected=t["digest"])
 
     ts = read_threads(root, state)
     ts.sort(key=lambda t: t["last_dt"] or datetime.datetime.min, reverse=True)
@@ -988,19 +1795,29 @@ def cmd_sync(a):
     else:
         blocks["awaiting"].append("| - | *nothing waiting on you* | |")
 
-    text = log.read_text(encoding="utf-8")
     missing = []
     for name, (b, e) in BLOCKS.items():
         if b in text and e in text:
             text = text[:text.index(b) + len(b)] + "\n" + "\n".join(blocks[name]) + "\n" + text[text.index(e):]
         else:
             missing.append(name)
-    atomic_write(log, text)
+    work = read_plan_work(root, state, ts)
+    span, plan_note = plans_block(text)
+    if span:
+        start, end = span
+        lines = text.splitlines(keepends=True)
+        lines[start + 1:end] = [row + "\n" for row in render_plans(work.active())]
+        text = "".join(lines)
+    elif not plan_note and work.plans:
+        plan_note = plans_opt_in(state)
+    atomic_write(log, text, expected=before)
     print(f"synced {state}/{INDEX_FILE} - {len(ts)} threads, {len(openagent)} open between members, "
           f"{len(openask)} awaiting owner")
     if missing:
         print(f"  note: no marker block for {', '.join(missing)} - add the "
               f"<!-- handoff:{missing[0]}:start/end --> pair to {state}/{INDEX_FILE}")
+    if plan_note:
+        print(f"  note: {plan_note}")
 
 
 def cmd_summary(a):
@@ -1031,6 +1848,7 @@ def cmd_summary(a):
         print(f"\nYOURS ({a.member}): {len(mine)} thread(s) waiting on you")
         for t in mine:
             print(line(t))
+    print_plan_summary(read_plan_work(root, state, ts).active(), a.member)
     print(f"\nFull index: {state}/{INDEX_FILE}   Rules: {state}/PROTOCOL.md   Ownership: {state}/ROSTER.md")
 
 
@@ -1294,6 +2112,9 @@ def cmd_doctor(a):
     notes += gitignore_notes(root, state)
     notes += invocation_notes(root, state)
     notes += roster_notes(root, state, ts)
+    work = read_plan_work(root, state, ts)
+    p += work.problems
+    notes += work.notes
     seen = {}
     for t in ts:
         for h in REQUIRED_HEADERS - set(t["hdr"]):
@@ -1316,10 +2137,11 @@ def cmd_doctor(a):
             if dt is None:
                 p.append(f"{t['id']}: impossible stamp [{who}, {ddmm}, {hhmm}] - "
                          f"no such date and time")
-        for hdr_line in HEADERISH.findall(t["text"]):
-            if not STAMP.match(f"**[{hdr_line}]**"):
-                p.append(f"{t['id']}: comment header '[{hdr_line}]' is not "
-                         f"[Name, DDMM, HHMM] - it will not be read as a comment")
+        for line, header in t["bad_stamps"]:
+            p.append(f"{t['id']}: comment header {header} at line {line} is not "
+                     "[Name, DDMM, HHMM] - it will not be read as a comment")
+        if t["fence"]:
+            p.append(unclosed_fence(t["path"], t["fence"]))
         if t["dated"] and t["raw"] != refresh_meta(t):
             p.append(f"{t['id']}: Latest/Updated stale - run `handoff sync`")
 
@@ -1329,6 +2151,15 @@ def cmd_doctor(a):
             p.append(f"{state}/{INDEX_FILE} missing")
     else:
         body = log.read_text(encoding="utf-8")
+        span, plan_problem = plans_block(body)
+        if plan_problem:
+            p.append(f"{state}/{INDEX_FILE}: {plan_problem}")
+        elif not span and work.plans:
+            notes.append(plans_opt_in(state))
+        if span:
+            plans_start, plans_end = span
+            lines = body.splitlines(keepends=True)
+            body = "".join(lines[:plans_start] + lines[plans_end + 1:])
         for name, (b, e) in BLOCKS.items():
             if b not in body or e not in body:
                 p.append(f"{state}/{INDEX_FILE}: missing '{name}' marker block - "
@@ -1432,6 +2263,37 @@ def main():
     s.add_argument("paths", nargs="*",
                    help="repo-relative files to move (collect only)")
     s.set_defaults(func=cmd_review_temp)
+
+    plan = sub.add_parser("plan", parents=[common], help="draft, activate or show a plan")
+    actions = plan.add_subparsers(dest="action", required=True)
+    s = actions.add_parser("new", parents=[common], help="create an empty draft")
+    s.add_argument("title")
+    s.add_argument("--frm", required=True)
+    s.set_defaults(func=cmd_plan)
+    s = actions.add_parser("activate", parents=[common], help="activate an agreed draft")
+    s.add_argument("id")
+    s.add_argument("--frm", required=True)
+    s.add_argument("--agreed-in", required=True, metavar="AGENT-###")
+    s.set_defaults(func=cmd_plan)
+    s = actions.add_parser("show", parents=[common], help="show computed step states")
+    s.add_argument("id")
+    s.set_defaults(func=cmd_plan)
+
+    step = sub.add_parser("step", parents=[common], help="record progress in your member log")
+    actions = step.add_subparsers(dest="action", required=True)
+    for action, help_text in (("start", "start or resume a step"), ("note", "record activity"),
+                              ("block", "block on a live AGENT thread"), ("done", "record completion")):
+        s = actions.add_parser(action, parents=[common], help=help_text)
+        s.add_argument("target", metavar="PLAN-###/S#")
+        s.add_argument("--frm", required=True)
+        add_body_args(s)
+        if action == "block":
+            s.add_argument("--thread", required=True, metavar="AGENT-###")
+        if action == "done":
+            evidence = s.add_mutually_exclusive_group(required=True)
+            evidence.add_argument("--evidence", nargs="+", metavar="PATH")
+            evidence.add_argument("--thread", metavar="AGENT-###")
+        s.set_defaults(func=cmd_step)
 
     s = sub.add_parser("sync", parents=[common], help="regenerate handoff INDEX.md blocks")
     s.set_defaults(func=cmd_sync)

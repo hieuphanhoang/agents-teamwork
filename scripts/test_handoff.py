@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 CLI = HERE / "handoff.py"
@@ -1521,6 +1522,522 @@ no From->To header, bogus status, implausible stamp
         shutil.rmtree(d, ignore_errors=True)
 
 
+PLAN_START = "<!-- handoff:plans:start -->"
+PLAN_END = "<!-- handoff:plans:end -->"
+STEPS = "| ID | Step | Owner | Depends | Done when |\n|---|---|---|---|---|\n"
+CREATED = "2026-01-01 12:00"
+EVENT_TIME = "2026-01-01T12:00:00Z"
+
+
+def write_roster(root, *extra, state=".handoff"):
+    meta(root, "ROSTER.md", state).write_text(
+        "# Roster\n\nInvocation mode: independent\n\n## Members\n\n"
+        "| Name | Invoked by |\n|---|---|\n"
+        + "".join(f"| {name} | owner |\n" for name in ("Opus", "Codex", "Sol", *extra)),
+        encoding="utf-8")
+
+
+def write_plan(root, table, *, plan="PLAN-001", title="Parser", status="active",
+               author="Opus", filename=None, created=CREATED):
+    folder = meta(root, "plans")
+    folder.mkdir(exist_ok=True)
+    path = folder / (filename or f"{plan}-parser.md")
+    agreed = "-" if status == "draft" else "AGENT-001"
+    path.write_text(f"# `{plan}` - {title}\n\n| | |\n|---|---|\n"
+                    f"| **Author** | {author} |\n| **Status** | {status} |\n"
+                    f"| **Agreed in** | {agreed} |\n| **Time** | {created} |\n\n"
+                    f"## Goal\n\nGoal prose.\n\n## Steps\n\n{table}", encoding="utf-8")
+    return path
+
+
+def event(action, *, step="PLAN-001/S1", author="Codex", at=EVENT_TIME,
+          metadata="", body="", stamp="0101, 1200"):
+    return (f"\n---\n\n**[{author}, {stamp}]**\n\n`{step}` {action} at={at}"
+            f"{metadata}\n\n{body}\n")
+
+
+def write_progress(root, name, records, member=None):
+    folder = meta(root, "progress")
+    folder.mkdir(exist_ok=True)
+    path = folder / f"{name}.md"
+    path.write_text(f"# Progress - {name}\n\n| | |\n|---|---|\n"
+                    f"| **Member** | {member or name} |\n| **Time** | {CREATED} |\n"
+                    + records, encoding="utf-8")
+    return path
+
+
+def step(root, action, *args, member="Codex", target="PLAN-001/S1", expect_ok=True):
+    return run(root, "step", action, target, "--frm", member, *args, expect_ok=expect_ok)
+
+
+def refused(name, result, clue, code=1):
+    output = result.stdout + result.stderr
+    check(name, result.returncode == code and clue.lower() in output.lower()
+          and "Traceback" not in output, output)
+
+
+def add_thread(root, status="open", *, ask=False):
+    run(root, "new", "Discussion", "--frm", "Opus", "--to", "Codex", "--body", "Opening",
+        *( ["--ask"] if ask else []))
+    path = max(logs(root).glob(f"{'ASK' if ask else 'AGENT'}-*.md"))
+    if status != "open":
+        path.write_text(path.read_text(encoding="utf-8").replace(
+            "**Status** | open", f"**Status** | {status}"), encoding="utf-8")
+    return path
+
+
+def t_plan_create_and_activate():
+    with tempfile.TemporaryDirectory(prefix="handoff-plan-") as tmp:
+        d = pathlib.Path(tmp)
+        refused("plan new needs initialized state", run(d, "plan", "new", "Parser", "--frm",
+                "Opus", expect_ok=False), "init")
+        run(d, "init")
+        write_roster(d)
+        check("init leaves plans and progress lazy", not meta(d, "plans").exists()
+              and not meta(d, "progress").exists())
+        for title in ("   ", "one\ntwo"):
+            refused("plan new refuses a blank or multiline title", run(d, "plan", "new", title,
+                    "--frm", "Opus", expect_ok=False), "title")
+        refused("plan author must match exact roster case", run(d, "plan", "new", "Parser",
+                "--frm", "opus", expect_ok=False), "roster")
+        for title in ("!!!", "Parse | stamps"):
+            r = run(d, "plan", "new", title, "--frm", "Opus")
+            check("plan new prints its relative path", "plans" in r.stdout and ".md" in r.stdout)
+        plans = sorted(meta(d, "plans").glob("*.md"))
+        check("plan new allocates IDs and a nonempty fallback slug",
+              len(plans) == 2 and plans[0].name.startswith("PLAN-001-")
+              and len(plans[0].stem) > len("PLAN-001-") and plans[1].name.startswith("PLAN-002-"))
+        draft = plans[1]
+        first = draft.read_bytes()
+        check("draft has authored metadata and sections", all(x in first for x in (
+            b"**Author** | Opus", b"**Status** | draft", b"**Agreed in** | -", b"**Time**",
+            b"## Goal", b"## Done when", b"## Steps", b"| ID | Step | Owner | Depends | Done when |")))
+        check("plan show permits an empty draft and is read-only",
+              "draft" in run(d, "plan", "show", "PLAN-002").stdout and draft.read_bytes() == first)
+        add_thread(d)
+        add_thread(d, ask=True)
+
+        def activate(thread="AGENT-001", member="Opus", ok=False):
+            return run(d, "plan", "activate", "PLAN-002", "--frm", member,
+                       "--agreed-in", thread, expect_ok=ok)
+
+        refused("activation requires steps", activate(), "step")
+        draft.write_bytes(first.rstrip() + b"\n| S2 | Fix parser | Codex | - | Green tests |\n")
+        refused("activation is author-only", activate(member="Sol"), "author")
+        refused("activation requires an existing thread", activate("AGENT-009"), "AGENT-009")
+        refused("ASK thread is not eligible for activation", activate("ASK-001"), "AGENT-")
+        write_plan(d, STEPS + "| S1 | Bad unrelated plan | Codex | S9 | - |\n",
+                   status="draft", filename=plans[0].name)
+        activate(ok=True)
+        active_text = draft.read_bytes()
+        check("one-speaker thread supports author attestation", b"**Status** | active" in active_text
+              and b"**Agreed in** | AGENT-001" in active_text)
+        check("identical activation is a read-only success", "already active" in activate(ok=True).stdout
+              and draft.read_bytes() == active_text)
+        add_thread(d)
+        refused("active plan cannot change its agreement", activate("AGENT-002"), "active")
+        idx = meta(d, "INDEX.md").read_text(encoding="utf-8")
+        check("activation sync escapes title pipes and shows ready steps",
+              r"Parse \| stamps" in idx and "0/1" in idx and "S2" in idx)
+        missing = run(d, "plan", "show", "PLAN-009", expect_ok=False)
+        refused("plan show diagnoses a missing ID", missing, "PLAN-009")
+        draft.write_bytes(active_text.replace(b"**Status** | active", b"**Status** | dropped"))
+        check("plan show supports dropped history", "dropped" in run(d, "plan", "show", "PLAN-002").stdout)
+        refused("dropped plan cannot reactivate", activate(), "dropped")
+
+
+def t_plan_table_and_doctor():
+    d = fresh()
+    try:
+        write_roster(d)
+        add_thread(d)
+        valid = ("| Extra | Owner | Step | ID | Depends |\n|---|---|---|---|---|\n"
+                 "| ignored | Codex | First | S1 | |\n| - | Sol | Second | S2 | - |\n"
+                 "| - | Opus | Third | S3 | S1, S2 |\n\n"
+                 "## Examples\n\n| ID | Step | Owner |\n|---|---|---|\n| invalid | x | x |\n")
+        write_plan(d, valid, status="draft")
+        r = run(d, "plan", "show", "PLAN-001", expect_ok=False)
+        check("Steps table uses column names, accepts blank/comma dependencies and ignores later tables",
+              r.returncode == 0 and all(x in r.stdout for x in ("S1", "S2", "S3", "todo", "Codex", "Sol")),
+              r.stdout + r.stderr)
+        for table, clue in (
+            ("| ID | Step | Thing |\n|---|---|---|\n", "Owner"),
+            ("| ID | Step | Owner | Owner |\n|---|---|---|---|\n", "duplicate"),
+            ("```md\n" + STEPS + "```\n", "Steps"),
+            (STEPS + "| S1 | Too short |\n", "row"),
+            (STEPS + "| X1 | Wrong ID | Codex | - | - |\n", "X1"),
+            (STEPS + "| S1 | A | Codex | - | - |\n| S1 | B | Sol | - | - |\n", "duplicate"),
+            (STEPS + "| S1 | A | Codex | S4 | - |\n", "S4"),
+            (STEPS + "| S1 | A | Codex | S2 | - |\n| S2 | B | Sol | S1 | - |\n", "cycle"),
+        ):
+            write_plan(d, table, status="draft")
+            refused(f"doctor checks plan table: {clue}", run(d, "doctor", expect_ok=False), clue)
+        write_plan(d, STEPS + "| S1 | A | Gone | - | - |\n", status="draft")
+        doctor = run(d, "doctor")
+        check("unknown step owners are doctor notes", "NOTES" in doctor.stdout and "Gone" in doctor.stdout)
+        refused("unknown step owner prevents activation", run(d, "plan", "activate", "PLAN-001",
+                "--frm", "Opus", "--agreed-in", "AGENT-001", expect_ok=False), "Gone")
+        write_plan(d, valid, status="draft", created="2026-02-30 12:00")
+        refused("doctor checks plan metadata date", run(d, "doctor", expect_ok=False), "Time")
+        write_plan(d, valid, plan="PLAN-009", filename="PLAN-001-parser.md", status="draft")
+        refused("plan heading ID must match filename", run(d, "plan", "show", "PLAN-001",
+                expect_ok=False), "heading")
+        r = run(d, "summary")
+        check("malformed plan does not hide normal thread summary", "AGENT-001" in r.stdout)
+        check("malformed plan does not break normal INDEX sync", "1 threads" in run(d, "sync").stdout)
+        write_plan(d, valid, status="draft")
+        write_plan(d, valid, status="draft", filename="PLAN-001-also.md")
+        refused("doctor diagnoses duplicate plan IDs", run(d, "doctor", expect_ok=False), "duplicate")
+        refused("plan show refuses ambiguous IDs", run(d, "plan", "show", "PLAN-001", expect_ok=False),
+                "duplicate")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def t_step_lifecycle():
+    d = fresh()
+    try:
+        write_roster(d)
+        add_thread(d)
+        add_thread(d, "closed")
+        bad = add_thread(d, "typo")
+        plan = write_plan(d, STEPS + "| S1 | First | Codex | - | Green tests |\n"
+                          "| S2 | Second | Sol | S1 | Docs landed |\n"
+                          "| S3 | Third | Codex | - | Ship it |\n")
+        refused("step start checks dependencies", step(d, "start", member="Sol", target="PLAN-001/S2",
+                expect_ok=False), "S1")
+        refused("step start requires the owner", step(d, "start", member="Sol", expect_ok=False), "owner")
+        refused("step start has no force flag", step(d, "start", "--force", expect_ok=False), "--force", 2)
+        refused("step note needs a nonblank body", step(d, "note", "--body", " ", expect_ok=False), "body")
+        refused("step note needs an exact roster name", step(d, "note", "--body", "x", member="sol",
+                expect_ok=False), "roster")
+        refused("step note requires an existing step", step(d, "note", "--body", "x", target="PLAN-001/S9",
+                expect_ok=False), "S9")
+        step(d, "start")
+        step(d, "start", target="PLAN-001/S3")
+        log = meta(d, "progress/Codex.md")
+        first = log.read_bytes()
+        refused("already active start is refused", step(d, "start", expect_ok=False), "active")
+        check("start retry does not rewrite evidence clock", log.read_bytes() == first)
+        evidence = d / "file space.md"
+        evidence.write_text("test proof", encoding="utf-8")
+        evidence2 = d / "sub" / "second.md"
+        evidence2.parent.mkdir()
+        evidence2.write_text("more proof", encoding="utf-8")
+        refused("block rejects a closed thread", step(d, "block", "--thread", "AGENT-002", expect_ok=False),
+                "live")
+        refused("block rejects an invalid thread status", step(d, "block", "--thread", "AGENT-003",
+                expect_ok=False), "live")
+        refused("block is owner-only", step(d, "block", "--thread", "AGENT-001", member="Sol",
+                expect_ok=False), "owner")
+        refused("done is owner-only", step(d, "done", "--thread", "AGENT-002", member="Sol",
+                expect_ok=False), "owner")
+        refused("done rejects a live evidence thread", step(d, "done", "--thread", "AGENT-001",
+                expect_ok=False), "closed")
+        refused("done requires one form of evidence", step(d, "done", expect_ok=False), "required", 2)
+        refused("done rejects conflicting evidence flags", step(d, "done", "--evidence", evidence.name,
+                "--thread", "AGENT-002", expect_ok=False), "not allowed", 2)
+        check("failed transitions do not append", log.read_bytes() == first)
+        step(d, "block", "--thread", "AGENT-001")
+        idx = meta(d, "INDEX.md").read_bytes()
+        body = d / "note.txt"
+        body.write_text("Quoted `text` and | pipes.\nSecond line.\n", encoding="utf-8")
+        step(d, "note", "--body-file", str(body), member="Sol")
+        check("note preserves INDEX and round-trips body", meta(d, "INDEX.md").read_bytes() == idx
+              and body.read_text(encoding="utf-8").strip()
+              in meta(d, "progress/Sol.md").read_text(encoding="utf-8"))
+        waiting = run(d, "waiting", "cOdEx").stdout
+        check("waiting equals summary and shows active and blocked work", waiting == run(d, "summary", "cOdEx").stdout
+              and all(x in waiting for x in ("YOUR PLAN WORK", "S1", "AGENT-001", "S3", "Ship it")))
+        all_work = run(d, "summary").stdout
+        check("bare summary includes active plan overview", "ACTIVE PLANS" in all_work and "0/3" in all_work)
+        step(d, "start")
+        check("resume clears the blocker", "AGENT-001" not in run(d, "plan", "show", "PLAN-001").stdout)
+        stale = d / "stale.md"
+        stale.touch()
+        os.utime(stale, (946684800, 946684800))
+        for path, clue in ((stale.name, "stale"), ("absent.md", "absent.md"), ("sub", "file"),
+                           (str(evidence), "relative"), ("../escape", "relative"),
+                           ("C:drive.md", "relative"), ("bad\npath", "path")):
+            refused(f"step evidence rejects {clue}", step(d, "done", "--evidence", evidence.name, path,
+                    expect_ok=False), clue)
+        step(d, "done", "--evidence", evidence.name, r"sub\second.md")
+        check("done records canonical JSON paths and accepts evidence before resume",
+              'evidence=["file space.md","sub/second.md"]' in log.read_text(encoding="utf-8"))
+        refused("done step is terminal", step(d, "start", expect_ok=False), "done")
+        check("completed dependency unlocks another member's ready step",
+              "Second" in run(d, "waiting", "Sol").stdout and "Ready" in run(d, "waiting", "Sol").stdout)
+        bad.write_text(bad.read_text(encoding="utf-8").replace("Status** | typo", "Status** | blocked"),
+                       encoding="utf-8")
+        step(d, "start", member="Sol", target="PLAN-001/S2")
+        step(d, "block", "--thread", "AGENT-003", member="Sol", target="PLAN-001/S2")
+        step(d, "start", member="Sol", target="PLAN-001/S2")
+        step(d, "done", "--thread", "AGENT-002", member="Sol", target="PLAN-001/S2")
+        step(d, "done", "--thread", "AGENT-002", target="PLAN-001/S3")
+        check("doctor notes an active plan with all steps done", "all steps" in run(d, "doctor").stdout)
+        plan.write_text(plan.read_text(encoding="utf-8").replace("**Status** | active", "**Status** | done"),
+                        encoding="utf-8")
+        run(d, "step", "note", "PLAN-001/S1", "--frm", "Sol", "--body-stdin", stdin_text="historical note\n")
+        check("historical plan show retains done states and latest note",
+              all(x in run(d, "plan", "show", "PLAN-001").stdout for x in ("done", "note", "Sol")))
+        refused("step transitions require an active plan", step(d, "start", expect_ok=False), "active")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def t_progress_ordering_and_doctor():
+    d = fresh()
+    try:
+        write_roster(d)
+        add_thread(d)
+        add_thread(d, "closed")
+        table = STEPS + "| S1 | First | Codex | - | Proof |\n| S2 | Second | Sol | - | - |\n"
+        write_plan(d, table)
+        first = event("start")
+        block = event("block", metadata=" thread=AGENT-001")
+        done = event("done", metadata=" thread=AGENT-002")
+        own = write_progress(d, "Codex", first + block + first + done)
+        later_name = event("note", author="Sol", body=("~~~md\n" + event("block", author="Sol", metadata=
+                            " thread=AGENT-001").strip() + "\n~~~\n"))
+        write_progress(d, "Sol", later_name + event("note", author="Sol", body="Last tied note"))
+        r = run(d, "plan", "show", "PLAN-001", expect_ok=False)
+        check("append order decides transitions and filename then record position break activity ties",
+              r.returncode == 0 and all(x in r.stdout for x in ("done", "note", "Sol", EVENT_TIME, "Last tied note")),
+              r.stdout + r.stderr)
+        check("fenced fake events do not enter replay", "PROBLEMS" not in run(d, "doctor").stdout)
+        run(d, "reply", "AGENT-002", "--frm", "Codex", "--body", "Reopened", "--status", "answered")
+        check("doctor notes a reopened evidence thread", "no longer closed" in run(d, "doctor").stdout)
+        write_progress(d, "Codex", first + block)
+        run(d, "reply", "AGENT-001", "--frm", "Codex", "--body", "Closed", "--status", "closed")
+        check("doctor notes when a current blocker stops being live", "no longer live" in run(d, "doctor").stdout)
+        for records, clue in (
+            (first + first, "transition"),
+            (event("start", step="PLAN-001/S9"), "S9"),
+            (event("note", step="PLAN-099/S1", body="x"), "PLAN-099"),
+            (event("start", author="Sol"), "author"),
+            (event("start", at="2026-02-30T12:00:00Z"), "timestamp"),
+            (event("start", stamp="3102, 1260"), "impossible stamp"),
+            ("\n**[Codex, 0101, 1200]**\n\n`PLAN-001/S1` start at=" + EVENT_TIME + "\n", "separator"),
+            (event("start", metadata=" thread=AGENT-001"), "metadata"),
+            (first + event("block", metadata=" thread=ASK-001"), "metadata"),
+            (first + event("done", metadata=" evidence=[7]"), "evidence"),
+            (first + event("done", metadata=' evidence=["../invalid.md"]'), "evidence"),
+            (first + event("done", metadata=' evidence=["valid.md"] trailing'), "evidence"),
+        ):
+            write_progress(d, "Codex", records)
+            refused(f"doctor detects corrupt progress: {clue}", run(d, "doctor", expect_ok=False), clue)
+        write_progress(d, "Codex", first, member="Optimus")
+        refused("doctor compares progress Member header with filename", run(d, "doctor", expect_ok=False),
+                "Member")
+        write_progress(d, "Codex", first)
+        write_plan(d, table.replace("First | Codex", "First | Sol"))
+        refused("doctor catches ownership edits that invalidate recorded history",
+                run(d, "doctor", expect_ok=False), "owner")
+        write_plan(d, table.replace("First | Codex | -", "First | Codex | S2"))
+        refused("doctor catches dependency edits that invalidate recorded history",
+                run(d, "doctor", expect_ok=False), "dependency")
+        write_plan(d, table)
+        with own.open("a", encoding="utf-8") as out:
+            out.write("\n```md\n")
+        before = own.read_bytes()
+        refused("progress append refuses a target with an unclosed fence", step(d, "note", "--body", "x",
+                expect_ok=False), "unclosed fence at line")
+        check("refused progress append leaves bytes intact", own.read_bytes() == before)
+        refused("doctor locates an unclosed progress fence", run(d, "doctor", expect_ok=False),
+                "unclosed fence at line")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def t_plan_index_optional():
+    d = fresh()
+    try:
+        index = meta(d, "INDEX.md")
+        original = index.read_text(encoding="utf-8")
+        check("new indexes ship the optional plans markers", PLAN_START in original and PLAN_END in original)
+        without_pair = original[:original.index(PLAN_START)] + original[original.index(PLAN_END) + len(PLAN_END):]
+        index.write_text(without_pair, encoding="utf-8")
+        check("old no-plan index sync emits no plans warning", "plans" not in run(d, "sync").stdout)
+        check("old no-plan doctor emits no plans warning", "plans" not in run(d, "doctor").stdout)
+        check("no-plan summaries have no new sections", "PLAN" not in run(d, "summary", "Codex").stdout
+              and "PLAN" not in run(d, "summary").stdout)
+        write_roster(d)
+        add_thread(d)
+        write_plan(d, STEPS + "| S1 | A | Codex | - | - |\n", title="Proof for `AGENT-090`")
+        check("opt-in note supplies both markers once a plan exists", all(marker in run(d, "sync").stdout
+              for marker in (PLAN_START, PLAN_END)))
+        check("missing optional markers stay a doctor note", "plans" in run(d, "doctor").stdout)
+        for broken in (f"{PLAN_START}\nkeep this", f"{PLAN_END}\nkeep this", f"{PLAN_END}\nkeep this\n{PLAN_START}",
+                       f"{PLAN_START}\n{PLAN_START}\nkeep this\n{PLAN_END}"):
+            index.write_text(without_pair + "\n" + broken + "\n", encoding="utf-8")
+            check("sync diagnoses and preserves damaged plans markers",
+                  "plans" in run(d, "sync").stdout and broken in index.read_text(encoding="utf-8"))
+            refused("doctor treats damaged plans markers as a problem", run(d, "doctor", expect_ok=False),
+                    "plans marker")
+        index.write_text(without_pair + f"\n{PLAN_START}\nbody\n{PLAN_END}\n", encoding="utf-8")
+        run(d, "sync")
+        updated = index.read_text(encoding="utf-8")
+        check("sync maintains opt-in plan table without rewriting history prose",
+              "0/1" in updated and "Conversation history" in updated and "| Blocked (thread) |" in updated)
+        check("doctor does not read plan titles as thread references", run(d, "doctor").returncode == 0)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def t_plan_custom_state_and_member_paths():
+    with tempfile.TemporaryDirectory(prefix="handoff-plans-custom-") as tmp:
+        d = pathlib.Path(tmp)
+        state = "team/handoff"
+        run(d, "init", "--state-dir", state)
+        write_roster(d, state=state)
+        run(d, "--state-dir", state, "new", "Agree", "--frm", "Opus", "--to", "Codex")
+        run(d, "--state-dir", state, "plan", "new", "Parser", "--frm", "Opus")
+        plan = next(meta(d, "plans", state).glob("*.md"))
+        with plan.open("a", encoding="utf-8") as out:
+            out.write("| S1 | A | Codex | - | - |\n")
+        run(d, "plan", "--state-dir", state, "activate", "PLAN-001", "--frm", "Opus", "--agreed-in", "AGENT-001")
+        run(d, "step", "start", "--state-dir", state, "PLAN-001/S1", "--frm", "Codex", "--root", str(d))
+        check("nested commands carry state and root at all parser levels", meta(d, "progress/Codex.md", state).is_file()
+              and not meta(d, "plans").exists() and "active" in run(d, "plan", "show", "PLAN-001", "--state-dir", state).stdout)
+        write_roster(d, "CON", "LPT1.log", "C:stream", "name?", "../slip", "trailing.", "codex", state=state)
+        for member in ("CON", "LPT1.log", "C:stream", "name?", "../slip", "trailing.", "codex"):
+            refused(f"step rejects an unsafe or colliding progress filename for {member}",
+                    run(d, "step", "note", "PLAN-001/S1", "--frm", member, "--body", "x",
+                        "--state-dir", state, expect_ok=False), "filename")
+        check("unsafe names create no progress files", len(list(meta(d, "progress", state).iterdir())) == 1)
+
+
+def t_plan_concurrent_writes_and_failed_sync():
+    d = fresh()
+    try:
+        write_roster(d)
+        base = [sys.executable, str(CLI), "--root", str(d)]
+        procs = [subprocess.Popen(base + ["plan", "new", title, "--frm", "Opus"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                 for title in ("One", "Two", "Three", "Four")]
+        outputs = ["".join(p.communicate(timeout=15)) for p in procs]
+        files = list(meta(d, "plans").glob("*.md"))
+        check("concurrent plan creation never allocates one ID to two slugs",
+              len(files) == sum(p.returncode == 0 for p in procs) > 0
+              and len({f.name.split("-", 2)[1] for f in files}) == len(files)
+              and all(p.returncode == 0 or (p.returncode == 1 and "retry" in output)
+                      for p, output in zip(procs, outputs)), "\n".join(outputs))
+        add_thread(d)
+        write_plan(d, STEPS + "| S1 | A | Codex | - | - |\n", plan="PLAN-099")
+        procs = [subprocess.Popen(base + ["step", "start", "PLAN-099/S1", "--frm", "Codex"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        outputs = ["".join(p.communicate(timeout=15)) for p in procs]
+        check("competing member transitions commit only one start", sorted(p.returncode for p in procs) == [0, 1]
+              and meta(d, "progress/Codex.md").read_text(encoding="utf-8").count("`PLAN-099/S1` start") == 1,
+              "\n".join(outputs))
+        index = meta(d, "INDEX.md")
+        before = index.read_bytes()
+        index.unlink()
+        r = step(d, "block", "--thread", "AGENT-001", target="PLAN-099/S1", expect_ok=False)
+        refused("failed INDEX refresh reports that the event was saved", r, "event saved")
+        check("post-commit failure names sync recovery and keeps the event",
+              "sync" in (r.stdout + r.stderr) and "`PLAN-099/S1` block"
+              in meta(d, "progress/Codex.md").read_text(encoding="utf-8"))
+        step(d, "note", "--body", "INDEX is still missing", target="PLAN-099/S1")
+        check("notes can be saved independently of the INDEX", not index.exists())
+        index.write_bytes(before)
+        check("sync recovers after a saved event", run(d, "sync").returncode == 0)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def t_fence_aware_threads():
+    d = fresh()
+    try:
+        write_roster(d)
+        path = add_thread(d)
+        raw = path.read_text(encoding="utf-8")
+        examples = ("\n````md\n| **Status** | draft |\n---\n**[Codex, 0201, 1200]**\n"
+                    "```\n**[Codex, 1 Jan 2026, 1200]**\n````\n"
+                    "\n   ~~~ markdown\n**[Sol, 0301, 1200]**\n   ~~~\n"
+                    "\n    **[Sol, 0401, 1200]**\n\nInline **[Sol, 0501, 1200]** example.\n"
+                    "\n| **Status** | dropped |\n| **Updated** | example |\n")
+        path.write_text(raw + examples, encoding="utf-8")
+        summary = run(d, "summary").stdout
+        check("thread header examples cannot change live state", "1 threads, 1 live" in summary and "open" in summary)
+        run(d, "sync")
+        check("backtick, tilde, indented and inline stamp examples are ignored", "(1 comments)" in
+              path.read_text(encoding="utf-8"))
+        check("doctor shares the same fence scan", "PROBLEMS" not in run(d, "doctor", expect_ok=False).stdout)
+        # With the opening Status absent, reply must never patch the body table.
+        path.write_text(path.read_text(encoding="utf-8").replace("| **Status** | open |\n", "", 1), encoding="utf-8")
+        run(d, "reply", "AGENT-001", "--frm", "Codex", "--body", "Real reply", "--status", "answered")
+        after = path.read_text(encoding="utf-8")
+        check("reply updates only opening metadata", "| **Status** | answered |" in after.split("\n---\n")[0]
+              and "| **Status** | dropped |" in after and "| **Updated** | example |" in after)
+        check("real reply outside fences counts", "(2 comments)" in after)
+        path.write_text(after + "\n~~~~md\n~~~\n", encoding="utf-8")
+        before = path.read_bytes()
+        refused("reply refuses an unclosed fence with a line number", run(d, "reply", "AGENT-001",
+                "--frm", "Codex", "--body", "Invisible", expect_ok=False), "unclosed fence at line")
+        check("refused reply leaves the thread intact", path.read_bytes() == before)
+        refused("doctor locates unclosed thread fence", run(d, "doctor", expect_ok=False), "unclosed fence at line")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def t_plan_digest_guards_and_evidence_clock():
+    d = fresh()
+    try:
+        write_roster(d)
+        add_thread(d)
+        table = STEPS + "| S1 | Proof | Codex | - | - |\n"
+        plan = write_plan(d, table, status="draft")
+        journal = write_progress(d, "Codex", event("note", body="Trailing hard break.  "))
+        old_body = journal.read_bytes().replace(b"\r\n", b"\n")
+        journal.write_bytes(old_body)
+        step(d, "note", "--body", "Keep prior bytes")
+        check("progress append preserves the exact previous bytes", journal.read_bytes().startswith(old_body))
+
+        import handoff
+
+        real_digest = handoff.digest
+
+        def race(path):
+            def edit_on_check(target):
+                if target == path:
+                    with target.open("ab") as out:
+                        out.write(b"\nConcurrent edit.\n")
+                return real_digest(target)
+            return mock.patch.object(handoff, "digest", side_effect=edit_on_check)
+
+        common = {"root": str(d), "state_dir": None}
+        for path, command, args in (
+            (plan, handoff.cmd_plan, argparse.Namespace(**common, action="activate", frm="Opus",
+                                                        id="PLAN-001", agreed_in="AGENT-001")),
+            (journal, handoff.cmd_step, argparse.Namespace(**common, action="note", frm="Codex",
+                                                          target="PLAN-001/S1", body="stale write")),
+        ):
+            failure = ""
+            with race(path):
+                try:
+                    command(args)
+                except SystemExit as exc:
+                    failure = str(exc)
+            text = path.read_text(encoding="utf-8")
+            check(f"digest guard preserves a concurrent edit to {path.name}", "changed on disk" in failure
+                  and "Concurrent edit." in text and "stale write" not in text and "**Status** | active" not in text,
+                  failure)
+        check("failed digest guards clean up their temporary files", not list(d.glob("**/*.handoff-tmp")))
+        write_plan(d, table)
+        write_progress(d, "Codex", event("start") + event("block", metadata=" thread=AGENT-001")
+                       + event("start", at="2026-01-01T13:00:00Z"))
+        exact = d / "exact.json"
+        exact.touch()
+        timestamp = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.timezone.utc).timestamp()
+        os.utime(exact, (timestamp, timestamp))
+        step(d, "done", "--evidence", exact.name)
+        check("first start is the inclusive evidence boundary, even after resume",
+              'evidence=["exact.json"]' in journal.read_text(encoding="utf-8"))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def run_all():
     print("agents-collaboration-protocol regression suite\n")
     for fn in (t_init, t_init_ships_the_tool,
@@ -1549,7 +2066,11 @@ def run_all():
                t_roundtrip, t_unicode_legacy, t_year_boundary,
                t_sort_across_years, t_external_edit, t_concurrent,
                t_owes_reply, t_relay_stamping, t_brief_compact_flag, t_ask_and_approval,
-               t_blank_status, t_doctor_catches):
+               t_blank_status, t_doctor_catches, t_fence_aware_threads,
+               t_plan_create_and_activate, t_plan_table_and_doctor, t_step_lifecycle,
+               t_progress_ordering_and_doctor, t_plan_index_optional,
+               t_plan_custom_state_and_member_paths, t_plan_concurrent_writes_and_failed_sync,
+               t_plan_digest_guards_and_evidence_clock):
         print(f"{fn.__name__}:")
         try:
             fn()
