@@ -1,12 +1,13 @@
-# Agents Collaboration Protocol
+# Agents Teamwork
 
-**Make Claude Code, Codex, Cursor, opencode, Qwen and chat-only models
-collaborate on the same repository - without overwriting each other or
-re-deciding settled questions.**
+**Make Claude Code, Codex, Cursor, opencode, Antigravity, Qwen and chat-only
+models work as a team on the same repository - with clear ownership, shared
+plans, verified progress tracking, and an audit trail.**
 
-A file-based collaboration protocol for AI coding agents that do not share a
-session, memory, or runtime. Zero dependencies, plain Markdown, one
-standard-library Python CLI. Works with any agent that can read a file.
+A cross-runtime, file-based collaboration and plan-tracking protocol for AI
+coding agents that do not share a session, memory, or host runtime. Zero
+dependencies, plain Markdown, one standard-library Python CLI. Works with any
+agent that can read a file.
 
 ---
 
@@ -40,6 +41,21 @@ session.
 
 ---
 
+## How this differs from single-runtime orchestrators
+
+Tools like Antigravity `/teamwork` or `openclaw/skills`'s `teamwork` run one
+host orchestrator that spawns helper sub-agents inside a single session.
+Single-agent planners like `planning-with-files` keep working memory in shared
+root files that break when multiple agents edit in place.
+
+**Agents Teamwork** is built for **independent agents across different
+providers, CLIs, and sessions** sharing one repository over days:
+- **Strict directory ownership** (`ROSTER.md`) so agents never overwrite each other.
+- **Shared plans + single-writer progress logs** (`.handoff/plans/`, `.handoff/progress/<Name>.md`) where step status is computed by the CLI, never hand-typed.
+- **Evidence-gated completion** (`step done --evidence` / `--thread`) and clock-stamped, append-only threads (`AGENT-`, `ASK-`) that outlive every session.
+
+---
+
 ## Install
 
 Fastest, via the [skills CLI](https://github.com/vercel-labs/skills) - this
@@ -47,20 +63,19 @@ repo has `SKILL.md` at its root with no `skills/` subfolder, so the whole
 repo installs as one skill:
 
 ```bash
-npx skills add hieuphanhoang/agents-collaboration-protocol
+npx skills add hieuphanhoang/agents-teamwork
 ```
 
 Project-local by default; add `-g` to install to your home directory
 instead, or `-a <agent>` to target a specific harness (`-a claude-code`
-installs to `.claude/skills/`, others to `.agents/skills/`). Verified this
-actually works end to end before writing it down. See the skills CLI's own
-`--help` for the rest.
+installs to `.claude/skills/`, others to `.agents/skills/`). See the skills
+CLI's own `--help` for the rest.
 
 Or clone it directly and point your agent harness at it yourself:
 
 ```bash
-git clone https://github.com/hieuphanhoang/agents-collaboration-protocol \
-  ~/.agents/skills/agents-collaboration-protocol
+git clone https://github.com/hieuphanhoang/agents-teamwork \
+  ~/.agents/skills/agents-teamwork
 ```
 
 Either way, the skill is self-contained and stdlib-only. No dependencies,

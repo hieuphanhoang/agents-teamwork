@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-agents-collaboration-protocol - file-based collaboration protocol for
+agents-teamwork - file-based collaboration, planning, and progress tracking for
 multi-provider agent teams.
 
 Every command reads the real system clock, so timestamps cannot be invented.
